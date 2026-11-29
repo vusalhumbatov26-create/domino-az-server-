@@ -117,7 +117,7 @@ const server=http.createServer(async(req,res)=>{
  }
 
  case 'match':
- if(!modes.includes(b.mode)||![50,100,150].includes(b.goal))
+if(!modes.includes(b.mode)||![50,101,200,300].includes(b.goal))
  return answer(res,400,{error:'bad game settings'});
  match(u,b.mode,b.goal);
  break;
