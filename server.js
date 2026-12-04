@@ -128,7 +128,65 @@ function answer(res,status,obj){
  res.end(JSON.stringify(obj));
 }
 
+
+// Owner-only management; credentials are configured in Render, not in the APK.
+const adminBans=new Set(),adminSessions=new Map(),adminAttempts=new Map();
+const adminOrigin='https://domino-az-server.onrender.com';
+const adminPassword=process.env.ADMIN_PASSWORD||'';
+const adminSalt=crypto.randomBytes(32);
+const adminDigest=adminPassword.length>=16&&adminPassword.length<=256?crypto.scryptSync(adminPassword,adminSalt,32):null;
+const adminOtpRaw=(process.env.ADMIN_TOTP_SECRET||'').toUpperCase().replace(/[\s=]/g,'');
+function adminDecode32(s){if(!/^[A-Z2-7]{32,128}$/.test(s))return null;let n=0,bits=0,a=[];for(const c of s){n=(n<<5)|'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c);bits+=5;if(bits>=8){bits-=8;a.push((n>>bits)&255)}}return Buffer.from(a)}
+const adminOtpKey=adminOtpRaw?adminDecode32(adminOtpRaw):null;
+let lastOtpStep=-1;
+function adminOtpStep(code){if(!adminOtpRaw)return 0;if(!adminOtpKey||!/^\d{6}$/.test(code))return -1;const t=Math.floor(Date.now()/30000);for(let i=t-1;i<=t+1;i++){if(i<=lastOtpStep)continue;const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(i));const mac=crypto.createHmac('sha1',adminOtpKey).update(b).digest(),o=mac[mac.length-1]&15;const k=String((mac.readUInt32BE(o)&0x7fffffff)%1000000).padStart(6,'0');if(crypto.timingSafeEqual(Buffer.from(k),Buffer.from(code)))return i}return -1}
+function adminEscape(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function adminSend(res,status,body,headers={}){res.writeHead(status,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",...headers});res.end(body)}
+function adminPage(content){return '<!doctype html><html lang="az"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Domino — İdarəetmə</title><style>body{font:16px system-ui;background:#111d20;color:#fff2d4;max-width:760px;margin:24px auto;padding:0 16px}h1,h2{color:#ffd57e}section{background:#1b2c30;border:1px solid #846c3b;border-radius:12px;padding:16px;margin:12px 0}label{display:block;margin:8px 0}input,button{font:inherit;padding:10px;border-radius:7px;max-width:100%;box-sizing:border-box}input{width:100%;background:#102023;color:white;border:1px solid #ac975e}button{background:#e9c674;color:#21170a;border:0;font-weight:bold;margin:6px 0}small{display:block;overflow-wrap:anywhere;color:#c5d1d2}form{margin:0}</style><h1>DOMİNO AZ CLUB · ADMIN</h1>'+content+'</html>'}
+function adminLogin(msg=''){return adminPage('<section><p>'+adminEscape(msg)+'</p><form method="post" action="/admin/login"><label>Şəxsi admin şifrəsi<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>'+(adminOtpRaw?'<label>Təsdiq kodu<input name="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>':'')+'<button>Giriş</button></form></section>')}
+function adminRate(key,max){const t=Date.now();let r=adminAttempts.get(key);if(!r||t-r.t>=900000){if(!r&&adminAttempts.size>=2000)return false;r={t,n:0};adminAttempts.set(key,r)}return ++r.n<=max}
+function adminCookie(req){return /(?:^|;\s*)domino_admin=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie||'')?.[1]||''}
+function adminSession(req){const token=adminCookie(req),s=adminSessions.get(token);if(!s||s.until<Date.now()){adminSessions.delete(token);return null}return s}
+function adminRedirect(res,cookie){adminSend(res,303,'',{Location:'/admin',...(cookie?{'Set-Cookie':cookie}:{})})}
+function adminForm(id,action,csrf,label){return '<form method="post" action="/admin/action"><input type="hidden" name="csrf" value="'+csrf+'"><input type="hidden" name="id" value="'+adminEscape(id)+'"><button name="action" value="'+action+'">'+label+'</button></form>'}
+async function adminBody(req){if(!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers['content-type']||''))throw Error('type');let parts=[],n=0;for await(const c of req){n+=c.length;if(n>4096)throw Error('size');parts.push(c)}return new URLSearchParams(Buffer.concat(parts).toString('utf8'))}
+async function adminPanel(req,res){try{
+ if(!adminDigest||(adminOtpRaw&&!adminOtpKey))return adminSend(res,503,adminPage('<section>Admin girişi hələ aktiv edilməyib.</section>'));
+ const path=req.url.split('?')[0],method=req.method;
+ if(method==='POST'&&req.headers.origin!==adminOrigin)return adminSend(res,403,'Forbidden');
+ if(method==='POST'&&path==='/admin/login'){
+  const ip=req.socket.remoteAddress||'unknown';
+  if(!adminRate('login:'+ip,5)||!adminRate('global',30))return adminSend(res,429,adminLogin('Çox sayda giriş cəhdi. 15 dəqiqə sonra yenidən yoxla.'));
+  const b=await adminBody(req),p=b.get('password')||'';
+  if(p.length>256)return adminSend(res,403,adminLogin('Giriş məlumatları yanlışdır.'));
+  const digest=await new Promise((resolve,reject)=>crypto.scrypt(p,adminSalt,32,(e,k)=>e?reject(e):resolve(k)));
+  const step=adminOtpStep(b.get('otp')||'');
+  if(!crypto.timingSafeEqual(digest,adminDigest)||step<0)return adminSend(res,403,adminLogin('Giriş məlumatları yanlışdır.'));
+  if(adminOtpRaw)lastOtpStep=step;
+  adminAttempts.delete('login:'+ip);adminSessions.clear();
+  const t=crypto.randomBytes(32).toString('hex');adminSessions.set(t,{until:Date.now()+1800000,csrf:crypto.randomBytes(24).toString('hex')});
+  return adminRedirect(res,'domino_admin='+t+'; Path=/admin; Secure; HttpOnly; SameSite=Strict; Max-Age=1800');
+ }
+ const s=adminSession(req);
+ if(!s){if(method==='GET'&&path==='/admin')return adminSend(res,200,adminLogin());return adminSend(res,403,'Forbidden')}
+ if(method==='POST'&&path==='/admin/action'){
+  const b=await adminBody(req);if(b.get('csrf')!==s.csrf||adminSession(req)!==s)return adminSend(res,403,'Forbidden');
+  const action=b.get('action'),id=b.get('id');
+  if(action==='logout'){adminSessions.delete(adminCookie(req));return adminRedirect(res,'domino_admin=; Path=/admin; Secure; HttpOnly; SameSite=Strict; Max-Age=0')}
+  if(action==='ban'&&valid(id)&&users.has(id)){adminBans.add(id);leave(users.get(id))}
+  else if(action==='unban'&&valid(id)){adminBans.delete(id)}else return adminSend(res,400,'Invalid action');
+  return adminRedirect(res);
+ }
+ if(method!=='GET'||path!=='/admin')return adminSend(res,404,'Not found');
+ prune();const all=[...users.values()],online=all.filter(u=>!adminBans.has(u.id)&&now()-u.seen<=ttl).length;
+ let body='<section>Qeydiyyatda: '+all.length+' · Onlayn: '+online+' · Bloklanan: '+adminBans.size+'<p>Məlumatlar hazırda serverin yaddaşındadır; yenidən başladıqda itə bilər.</p>'+adminForm('','logout',s.csrf,'Çıxış')+'</section><h2>Oyunçular (ilk 200)</h2>';
+ for(const u of all.slice(0,200)){const blocked=adminBans.has(u.id);body+='<section><b>'+adminEscape(u.profile.name)+'</b><small>'+adminEscape(u.id)+'</small><small>'+(blocked?'Bloklanıb':now()-u.seen<=ttl?'Onlayn':'Oflayn')+'</small>'+adminForm(u.id,blocked?'unban':'ban',s.csrf,blocked?'Bloku aç':'Blokla')+'</section>'}
+ return adminSend(res,200,adminPage(body));
+ }catch{return adminSend(res,400,'Invalid request')}}
+setInterval(()=>{const t=Date.now();for(const [k,v] of adminAttempts)if(t-v.t>=900000)adminAttempts.delete(k);for(const [k,v] of adminSessions)if(v.until<t)adminSessions.delete(k)},60000).unref();
+
 const server=http.createServer(async(req,res)=>{
+ if(req.url==='/admin'||req.url.startsWith('/admin/')||req.url.startsWith('/admin?'))return adminPanel(req,res);
  if(req.method==='OPTIONS')return answer(res,204,{});
  if(req.method==='GET'&&req.url==='/health')
  return answer(res,200,{ok:true});
@@ -161,6 +219,7 @@ const server=http.createServer(async(req,res)=>{
  if(!valid(b.id)||typeof b.token!=='string'||!/^[a-f0-9]{64}$/.test(b.token))
  return answer(res,400,{error:'bad identity'});
 
+ if(adminBans.has(b.id))return answer(res,403,{error:'account blocked'});
  const tokenHash=hashToken(b.token);
  if(!allow('t:'+tokenHash.toString('hex'),300))
  return answer(res,429,{error:'rate limit'});
