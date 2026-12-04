@@ -94,7 +94,7 @@ function match(u,mode,goal,stake){
  for(const [id,w] of waiting){
  if(id===u.id||w.mode!==mode||w.goal!==goal||w.stake!==stake)continue;
  const v=users.get(id);
- if(!v||v.room||now()-v.seen>ttl)continue;
+ if(!v||isBanned(v.id)||v.room||now()-v.seen>ttl)continue;
  const r={
  id:crypto.randomUUID(),
  players:[v.id,u.id],
@@ -103,6 +103,7 @@ function match(u,mode,goal,stake){
  mail:[[],[]],seq:[0,0]
  };
  rooms.set(r.id,r);
+ adminStats.matches++;
  v.room=u.room=r.id;
  waiting.delete(v.id);
  waiting.delete(u.id);
@@ -130,7 +131,17 @@ function answer(res,status,obj){
 
 
 // Owner-only management; credentials are configured in Render, not in the APK.
-const adminBans=new Set(),adminSessions=new Map(),adminAttempts=new Map();
+const adminBans=new Map(),adminSessions=new Map(),adminAttempts=new Map();
+let adminNews=null,adminAudit=[],adminStats={matches:0},dbPool=null,dbWrites=Promise.resolve();
+function isBanned(id){if(!adminBans.has(id))return false;const until=adminBans.get(id);if(until!==0&&until<=now()){adminBans.delete(id);return false}return true}
+function adminRecord(u){return u.control||(u.control={vip:false,adjustments:[],balance:null,capable:false})}
+function recordAudit(action,id,detail){adminAudit.unshift({time:now(),action,id,detail});if(adminAudit.length>50)adminAudit.length=50}
+function dbSnapshot(){return {version:1,users:[...users.values()].map(u=>({id:u.id,tokenHash:u.tokenHash.toString('hex'),profile:u.profile,control:adminRecord(u)})),bans:[...adminBans.entries()],news:adminNews,audit:adminAudit,stats:adminStats,lastOtpStep}}
+function persistState(){if(!dbPool)return Promise.resolve();const json=JSON.stringify(dbSnapshot());const write=dbWrites.then(()=>dbPool.query('INSERT INTO domino_state (id,data) VALUES (1,$1::jsonb) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data',[json]));dbWrites=write.catch(()=>{});return write.catch(e=>{console.error('Domino database write failed');server.close();setTimeout(()=>process.exit(1),300).unref();throw e})}
+async function restoreState(){if(!process.env.DATABASE_URL)return;const {Pool}=require('pg');dbPool=new Pool({connectionString:process.env.DATABASE_URL,max:3,connectionTimeoutMillis:10000});dbPool.on('error',()=>console.error('Domino database connection error'));await dbPool.query('CREATE TABLE IF NOT EXISTS domino_state (id integer PRIMARY KEY, data jsonb NOT NULL)');const result=await dbPool.query('SELECT data FROM domino_state WHERE id=1');const d=result.rows[0]?.data;if(!d)return;if(d.version!==1||!Array.isArray(d.users))throw Error('invalid database state');for(const u of d.users){if(!valid(u.id)||!/^[a-f0-9]{64}$/.test(u.tokenHash))throw Error('invalid stored identity');users.set(u.id,{id:u.id,tokenHash:Buffer.from(u.tokenHash,'hex'),profile:card(u.profile),seen:0,room:null,social:[],socialSeq:0,control:u.control})}for(const [id,until] of d.bans||[])if(valid(id)&&safeInt(until,0,Number.MAX_SAFE_INTEGER))adminBans.set(id,until);adminNews=d.news||null;adminAudit=Array.isArray(d.audit)?d.audit.slice(0,50):[];adminStats={matches:safeInt(d.stats?.matches,0,Number.MAX_SAFE_INTEGER)?d.stats.matches:0};if(Number.isSafeInteger(d.lastOtpStep))lastOtpStep=d.lastOtpStep}
+function adminFields(id,csrf){return '<input type="hidden" name="csrf" value="'+adminEscape(csrf)+'"><input type="hidden" name="id" value="'+adminEscape(id)+'">'}
+function adminControls(u,csrf){const a=adminRecord(u),id=u.id;let s='<p>Xal: '+(a.balance===null?'Məlum deyil':adminEscape(a.balance))+' · '+(a.capable?'Yeni tətbiq':'Köhnə tətbiq / sinxronlaşdırılmayıb')+' · Gözləyən xal əmri: '+a.adjustments.length+'</p><small>Xal telefonun bildirdiyi balansdır; ödəniş balansı deyil.</small>';s+='<form method="post" action="/admin/action">'+adminFields(id,csrf)+'<label>Xal əlavə et / çıxart<input name="delta" type="number" min="-100000000" max="100000000" placeholder="Məsələn, 5000 və ya -500" required></label><button name="action" value="points">Xalı dəyiş</button></form>';s+='<p>VIP: '+(a.vip?'Aktiv':'Deaktiv')+'</p>'+adminForm(id,a.vip?'vip_off':'vip_on',csrf,a.vip?'VIP-i ləğv et':'VIP ver');if(isBanned(id)){const until=adminBans.get(id);s+='<p>Blok: '+(until===0?'Daimi':adminEscape(new Date(until).toLocaleString('az-AZ',{timeZone:'Asia/Baku'})))+'</p>'+adminForm(id,'unban',csrf,'Bloku aç')}else{s+='<form method="post" action="/admin/action">'+adminFields(id,csrf)+'<label>Blok müddəti (saat; 0 = daimi)<input name="hours" type="number" min="0" max="8760" value="24" required></label><button name="action" value="ban">Blokla</button></form>'}return s}
+
 const adminOrigin='https://domino-az-server.onrender.com';
 const adminPassword=process.env.ADMIN_PASSWORD||'';
 const adminSalt=crypto.randomBytes(32);
@@ -162,7 +173,7 @@ async function adminPanel(req,res){try{
   const digest=await new Promise((resolve,reject)=>crypto.scrypt(p,adminSalt,32,(e,k)=>e?reject(e):resolve(k)));
   const step=adminOtpStep(b.get('otp')||'');
   if(!crypto.timingSafeEqual(digest,adminDigest)||step<0)return adminSend(res,403,adminLogin('Giriş məlumatları yanlışdır.'));
-  if(adminOtpRaw)lastOtpStep=step;
+  if(adminOtpRaw){lastOtpStep=step;await persistState()}
   adminAttempts.delete('login:'+ip);adminSessions.clear();
   const t=crypto.randomBytes(32).toString('hex');adminSessions.set(t,{until:Date.now()+1800000,csrf:crypto.randomBytes(24).toString('hex')});
   return adminRedirect(res,'domino_admin='+t+'; Path=/admin; Secure; HttpOnly; SameSite=Strict; Max-Age=1800');
@@ -173,14 +184,28 @@ async function adminPanel(req,res){try{
   const b=await adminBody(req);if(b.get('csrf')!==s.csrf||adminSession(req)!==s)return adminSend(res,403,'Forbidden');
   const action=b.get('action'),id=b.get('id');
   if(action==='logout'){adminSessions.delete(adminCookie(req));return adminRedirect(res,'domino_admin=; Path=/admin; Secure; HttpOnly; SameSite=Strict; Max-Age=0')}
-  if(action==='ban'&&valid(id)&&users.has(id)){adminBans.add(id);leave(users.get(id))}
-  else if(action==='unban'&&valid(id)){adminBans.delete(id)}else return adminSend(res,400,'Invalid action');
-  return adminRedirect(res);
+  if(action==='announce'){const message=clean(b.get('message'),500);if(!message)return adminSend(res,400,adminPage('<section>Elan boş ola bilməz. <a href="/admin">Geri</a></section>'));adminNews={id:crypto.randomUUID(),text:message,time:now()};recordAudit(action,'',message)}
+  else if(action==='clear_news'){adminNews=null;recordAudit(action,'','')}
+  else {if(!valid(id)||!users.has(id))return adminSend(res,400,'Invalid player');const u=users.get(id),a=adminRecord(u);
+   if(action==='ban'){const hours=Number(b.get('hours'));if(!safeInt(hours,0,8760))return adminSend(res,400,'Invalid duration');adminBans.set(id,hours===0?0:now()+hours*3600000);leave(u);recordAudit(action,id,String(hours)+' saat')}
+   else if(action==='unban'){adminBans.delete(id);recordAudit(action,id,'')}
+   else if(action==='vip_on'||action==='vip_off'){a.vip=action==='vip_on';recordAudit(action,id,'')}
+   else if(action==='points'){const delta=Number(b.get('delta'));if(!safeInt(delta,-100000000,100000000)||delta===0||a.adjustments.length>=100)return adminSend(res,400,adminPage('<section>Xal əmri etibarsızdır və ya gözləyən əmrlərin limiti dolub. <a href="/admin">Geri</a></section>'));a.adjustments.push({id:crypto.randomUUID(),delta});recordAudit(action,id,String(delta))}
+   else return adminSend(res,400,'Invalid action');
+  }
+  await persistState();return adminRedirect(res);
  }
  if(method!=='GET'||path!=='/admin')return adminSend(res,404,'Not found');
- prune();const all=[...users.values()],online=all.filter(u=>!adminBans.has(u.id)&&now()-u.seen<=ttl).length;
- let body='<section>Qeydiyyatda: '+all.length+' · Onlayn: '+online+' · Bloklanan: '+adminBans.size+'<p>Məlumatlar hazırda serverin yaddaşındadır; yenidən başladıqda itə bilər.</p>'+adminForm('','logout',s.csrf,'Çıxış')+'</section><h2>Oyunçular (ilk 200)</h2>';
- for(const u of all.slice(0,200)){const blocked=adminBans.has(u.id);body+='<section><b>'+adminEscape(u.profile.name)+'</b><small>'+adminEscape(u.id)+'</small><small>'+(blocked?'Bloklanıb':now()-u.seen<=ttl?'Onlayn':'Oflayn')+'</small>'+adminForm(u.id,blocked?'unban':'ban',s.csrf,blocked?'Bloku aç':'Blokla')+'</section>'}
+ prune();const all=[...users.values()],online=all.filter(u=>!isBanned(u.id)&&now()-u.seen<=ttl).length,blockedCount=all.filter(u=>isBanned(u.id)).length,active=[...rooms.values()].filter(r=>!r.closed).length;
+ const q=clean(new URL(req.url,adminOrigin).searchParams.get('q'),80).toLocaleLowerCase('az');
+ const found=all.filter(u=>!q||u.id.includes(q)||u.profile.name.toLocaleLowerCase('az').includes(q));
+ let body='<section><h2>İdarəetmə paneli</h2><p>Qeydiyyatda: '+all.length+' · Onlayn: '+online+' · Bloklanan: '+blockedCount+'</p><p>Aktiv masalar: '+active+' · Rəqib axtaran: '+waiting.size+' · Başlamış onlayn oyunlar: '+adminStats.matches+'</p><p>VIP: '+all.filter(u=>adminRecord(u).vip).length+' · Gözləyən xal əmrləri: '+all.reduce((n,u)=>n+adminRecord(u).adjustments.length,0)+'</p><small>Gəlir: real reklam və ödəniş sistemi hələ qoşulmayıb.</small><p>'+(dbPool?'PostgreSQL məlumat bazası aktivdir.':'Diqqət: daimi baza qoşulmayıb; server yenidən başlayanda məlumatlar itə bilər.')+'</p><p>İki mərhələli giriş: '+(adminOtpRaw?'Aktiv':'Hələ qoşulmayıb')+'</p><a style="color:#ffd57e" href="/admin">Yenilə</a>'+adminForm('','logout',s.csrf,'Çıxış')+'</section>';
+ body+='<section><h2>Ümumi elan</h2><p>'+(adminNews?adminEscape(adminNews.text):'Aktiv elan yoxdur')+'</p><form method="post" action="/admin/action">'+adminFields('',s.csrf)+'<label>Oyunçulara mesaj<input name="message" maxlength="500" required></label><button name="action" value="announce">Elanı göndər</button></form>'+adminForm('','clear_news',s.csrf,'Elanı sil')+'<small>Elan yeni APK serverə qoşulanda görünür.</small></section>';
+ body+='<h2>Oyunçular ('+found.length+')</h2><form method="get" action="/admin"><label>Ad və ya ID<input name="q" value="'+adminEscape(q)+'" maxlength="80"></label><button>Axtar</button></form>';
+ if(!found.length)body+='<section>Oyunçu tapılmadı. Oyun tətbiqini internetə qoşub qeydiyyatdan keçirmək lazımdır.</section>';
+ for(const u of found.slice(0,200)){const blocked=isBanned(u.id);body+='<section><b>'+adminEscape(u.profile.name)+'</b><small>'+adminEscape(u.id)+'</small><small>'+(blocked?'Bloklanıb':now()-u.seen<=ttl?'Onlayn':'Oflayn')+'</small>'+adminControls(u,s.csrf)+'</section>'}
+ if(found.length>200)body+='<p>İlk 200 nəticə göstərilir. Konkret oyunçu üçün axtarış et.</p>';
+ body+='<section><h2>Son idarəetmə əməliyyatları</h2>'+adminAudit.map(x=>'<small>'+adminEscape(new Date(x.time).toLocaleString('az-AZ',{timeZone:'Asia/Baku'}))+' · '+adminEscape(x.action)+' · '+adminEscape(x.id)+' · '+adminEscape(x.detail)+'</small>').join('')+'</section>';
  return adminSend(res,200,adminPage(body));
  }catch{return adminSend(res,400,'Invalid request')}}
 setInterval(()=>{const t=Date.now();for(const [k,v] of adminAttempts)if(t-v.t>=900000)adminAttempts.delete(k);for(const [k,v] of adminSessions)if(v.until<t)adminSessions.delete(k)},60000).unref();
@@ -219,12 +244,12 @@ const server=http.createServer(async(req,res)=>{
  if(!valid(b.id)||typeof b.token!=='string'||!/^[a-f0-9]{64}$/.test(b.token))
  return answer(res,400,{error:'bad identity'});
 
- if(adminBans.has(b.id))return answer(res,403,{error:'account blocked'});
+ if(isBanned(b.id))return answer(res,403,{error:'account blocked'});
  const tokenHash=hashToken(b.token);
  if(!allow('t:'+tokenHash.toString('hex'),300))
  return answer(res,429,{error:'rate limit'});
 
- let u=users.get(b.id);
+ let u=users.get(b.id),dirty=false;
 
  if(!u){
  if(b.op!=='register')
@@ -240,7 +265,7 @@ const server=http.createServer(async(req,res)=>{
  seen:now(),room:null,
  social:[],socialSeq:0
  };
- users.set(u.id,u);
+ users.set(u.id,u);dirty=true;
  }
 
  if(!crypto.timingSafeEqual(u.tokenHash,tokenHash))
@@ -248,17 +273,19 @@ const server=http.createServer(async(req,res)=>{
 
  u.seen=now();
  let out={ok:true};
+ if(b.adminProtocol===1){const a=adminRecord(u);if(!a.capable){a.capable=true;dirty=true}if(safeInt(b.adminBalance,0,Number.MAX_SAFE_INTEGER)&&a.balance!==b.adminBalance){a.balance=b.adminBalance;dirty=true}if(Array.isArray(b.adminAck)&&b.adminAck.length<=128){const ack=new Set(b.adminAck.filter(x=>typeof x==='string'&&x.length===36));const remaining=a.adjustments.filter(x=>!ack.has(x.id));if(remaining.length!==a.adjustments.length){a.adjustments=remaining;dirty=true}}out.adminControl={vip:a.vip,adjustments:a.adjustments,announcement:adminNews}}
+
 
  switch(b.op){
 
- case 'register':
- u.profile=card(b.profile);
- break;
+ case 'register':{
+ const next=card(b.profile);if(JSON.stringify(next)!==JSON.stringify(u.profile)){u.profile=next;dirty=true}
+ break;}
 
  case 'search':{
  const q=clean(b.q,80).toLocaleLowerCase('az');
  out.players=q?[...users.values()]
- .filter(v=>v.id!==u.id&&(v.id===q||v.profile.name.toLocaleLowerCase('az').includes(q)))
+ .filter(v=>v.id!==u.id&&!isBanned(v.id)&&(v.id===q||v.profile.name.toLocaleLowerCase('az').includes(q)))
  .slice(0,40)
  .map(v=>({id:v.id,...v.profile,online:now()-v.seen<=ttl})):[];
  break;
@@ -267,7 +294,7 @@ const server=http.createServer(async(req,res)=>{
  case 'match':
  if(!modes.includes(b.mode)||![50,101,200,300].includes(b.goal)||!stakes.has(b.stake))
  return answer(res,400,{error:'bad game settings'});
- match(u,b.mode,b.goal,b.stake);
+ {const before=adminStats.matches;match(u,b.mode,b.goal,b.stake);if(adminStats.matches!==before)dirty=true}
  break;
 
  case 'leave':
@@ -335,6 +362,7 @@ const server=http.createServer(async(req,res)=>{
  return answer(res,400,{error:'unknown operation'});
  }
 
+ if(dirty)await persistState();
  return answer(res,200,out);
  }catch(e){
  return answer(res,400,{error:'invalid request'});
@@ -344,4 +372,4 @@ const server=http.createServer(async(req,res)=>{
 server.requestTimeout=15000;
 server.headersTimeout=10000;
 server.maxHeadersCount=40;
-server.listen(Number(process.env.PORT)||8080,'0.0.0.0',()=>console.log('Domino lobby listening'));
+restoreState().then(()=>server.listen(Number(process.env.PORT)||8080,'0.0.0.0',()=>console.log('Domino lobby listening; storage: '+(dbPool?'postgres':'memory')))).catch(()=>{console.error('Domino database initialization failed');process.exit(1)});
